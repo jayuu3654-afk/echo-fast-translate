@@ -17,28 +17,92 @@ const corsHeaders = {
 };
 
 const GTX_URL = "https://translate.googleapis.com/translate_a/single";
+const CLIENTS5_URL = "https://clients5.google.com/translate_a/t";
 
-async function gtxTranslate(text: string, to: string, from = "auto"): Promise<{ translated: string; detected: string }> {
-  const params = new URLSearchParams({
-    client: "gtx",
-    sl: from || "auto",
-    tl: to || "en",
-    dt: "t",
-    q: text,
-  });
-  const res = await fetch(`${GTX_URL}?${params.toString()}`, {
-    headers: { "User-Agent": "Mozilla/5.0" },
-  });
-  if (!res.ok) {
-    throw new Error(`Translate upstream HTTP ${res.status}`);
+async function gtxTranslate(text: string, to: string, from = "auto"): Promise<{ translated: string; detected: string; engine: string }> {
+  const attempts: Array<{ name: string; run: () => Promise<{ translated: string; detected: string }> }> = [
+    {
+      name: "clients5-chrome-ex",
+      run: async () => {
+        const params = new URLSearchParams({
+          client: "dict-chrome-ex",
+          sl: from || "auto",
+          tl: to || "en",
+          q: text,
+        });
+        const res = await fetch(`${CLIENTS5_URL}?${params.toString()}`, {
+          headers: { "User-Agent": "Mozilla/5.0" },
+        });
+        if (!res.ok) throw new Error(`clients5 HTTP ${res.status}`);
+        const data = await res.json();
+        const first = Array.isArray(data) ? data[0] : null;
+        if (Array.isArray(first) && typeof first[0] === "string") {
+          return { translated: first[0], detected: typeof first[1] === "string" ? first[1] : from };
+        }
+        if (typeof first === "string") {
+          return { translated: first, detected: from };
+        }
+        throw new Error("clients5 unexpected response");
+      },
+    },
+    {
+      name: "gtx-chrome-ex",
+      run: async () => {
+        const params = new URLSearchParams({
+          client: "dict-chrome-ex",
+          sl: from || "auto",
+          tl: to || "en",
+          dt: "t",
+          q: text,
+        });
+        const res = await fetch(`${GTX_URL}?${params.toString()}`, {
+          headers: { "User-Agent": "Mozilla/5.0" },
+        });
+        if (!res.ok) throw new Error(`dict-chrome-ex HTTP ${res.status}`);
+        const data = await res.json();
+        const segments = Array.isArray(data?.[0]) ? data[0] : [];
+        const translated = segments
+          .map((seg: unknown) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
+          .join("");
+        const detected = typeof data?.[2] === "string" ? data[2] : from;
+        return { translated, detected };
+      },
+    },
+    {
+      name: "gtx",
+      run: async () => {
+        const params = new URLSearchParams({
+          client: "gtx",
+          sl: from || "auto",
+          tl: to || "en",
+          dt: "t",
+          q: text,
+        });
+        const res = await fetch(`${GTX_URL}?${params.toString()}`, {
+          headers: { "User-Agent": "Mozilla/5.0" },
+        });
+        if (!res.ok) throw new Error(`gtx HTTP ${res.status}`);
+        const data = await res.json();
+        const segments = Array.isArray(data?.[0]) ? data[0] : [];
+        const translated = segments
+          .map((seg: unknown) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
+          .join("");
+        const detected = typeof data?.[2] === "string" ? data[2] : from;
+        return { translated, detected };
+      },
+    },
+  ];
+
+  const errors: string[] = [];
+  for (const attempt of attempts) {
+    try {
+      const out = await attempt.run();
+      if (out.translated) return { ...out, engine: attempt.name };
+    } catch (err) {
+      errors.push(`${attempt.name}: ${String(err)}`);
+    }
   }
-  const data = await res.json();
-  const segments = Array.isArray(data?.[0]) ? data[0] : [];
-  const translated = segments
-    .map((seg: unknown) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
-    .join("");
-  const detected = typeof data?.[2] === "string" ? data[2] : from;
-  return { translated, detected };
+  throw new Error(`All translate upstreams failed (${errors.join(" | ")})`);
 }
 
 Deno.serve(async (req: Request) => {
@@ -113,8 +177,8 @@ Deno.serve(async (req: Request) => {
         }
       }
 
-      // 2. Translate live via zero-key Google GTX endpoint
-      const { translated, detected } = await gtxTranslate(sourceText, to, from);
+      // 2. Translate live via zero-key fallback chain (clients5 -> dict-chrome-ex -> gtx)
+      const { translated, detected, engine } = await gtxTranslate(sourceText, to, from);
       const lines = translated.split("\n");
 
       // 3. Save in Postgres cache
@@ -133,6 +197,7 @@ Deno.serve(async (req: Request) => {
         lines,
         target_lang: to,
         detected_lang: detected,
+        engine,
         cached: false,
       });
     }
